@@ -240,9 +240,9 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
                                 onClick = { sheet = Sheet.SendText }) { Text(if(vm.connected) "DeepSeek 识别" else "在线识别") }
                         }
                         FilledTonalButton(enabled = !busy && input.isNotBlank(),
-                            onClick = { recognize(MealInput.Text(input), LocalRecognizer) }) { Text("本机识别") }
+                            onClick = { recognize(MealInput.Text(input), LocalRecognizer(history)) }) { Text("本机识别") }
                     }
-                    if(remote==null) Hint("在「我的」填写 DeepSeek Key，即可识别文字和照片。")
+                    if(remote==null) Hint("本机识别支持食物库、历史记录和营养成分表文字；在「我的」填 DeepSeek Key 可识图。")
                     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (message.isNotEmpty()) Hint(message)
                     if (photo != null) TextButton(onClick = { sheet = Sheet.Photo }, enabled = !busy) {
@@ -336,8 +336,16 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Image(remember(image) { decodePreview(image.jpeg) }, "待识别餐食", Modifier.fillMaxWidth().height(150.dp).clip(corner),
                             contentScale = ContentScale.Fit)
-                        Text(if (remote != null) "将照片发送到 $host，用于识别食物并估算份量与营养。请确认画面内没有隐私信息。"
-                            else "请在「我的」中配置 DeepSeek 或图片接口。照片不会上传。")
+                        if (vm.connected) {
+                            Tabs(listOf("餐食照片", "营养成分表"), if (image.label) 1 else 0) {
+                                photo = image.copy(label = it == 1)
+                            }
+                        }
+                        Text(when {
+                            remote == null -> "请在「我的」中配置 DeepSeek 或图片接口。照片不会上传。"
+                            image.label -> "将照片发送到 $host，读取营养成分表并自动换算千焦为千卡。识别后请核对实际食用份量。"
+                            else -> "将照片发送到 $host，用于识别食物或营养成分表并估算营养。请确认画面内没有隐私信息。"
+                        })
                     }
                 },
                 confirmButton = {

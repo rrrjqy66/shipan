@@ -225,6 +225,73 @@ class EngineTest {
         assertTrue(parseFoods("未识别的菜").isEmpty())
     }
 
+    @Test fun localRecognitionRecognizesHistoryFoodsAndScalesPortions() {
+        val older = Day(date.minusDays(2), plan, listOf(
+            Meal(0, listOf(Food("Oatly燕麦奶", 250.0, listOf(120.0, 2.5, 16.0, 3.5), "手填"))),
+            Meal(1, listOf(Food("生椰拿铁", 400.0, listOf(220.0, 4.0, 26.0, 11.0), "DeepSeek 估算")))
+        ))
+        val newer = Day(date.minusDays(1), plan, listOf(
+            Meal(0, listOf(Food("Oatly燕麦奶", 200.0, listOf(100.0, 2.0, 14.0, 3.0), "手填"))),
+            Meal(1, listOf(Food("轻食套餐(低脂)", 0.0, listOf(480.0, 38.0, 46.0, 14.0), "整餐手填"))),
+            Meal(2, listOf(Food("米饭", 320.0, listOf(371.2, 8.32, 82.88, 0.96), "本地估算 · 份量待核对")))
+        ))
+        val seededDay = Day(date, plan, listOf(
+            Meal(0, listOf(Food("Oatly燕麦奶", 999.0, listOf(999.0, 99.0, 99.0, 99.0), "模拟估算")))
+        ), seeded = true)
+        val history = listOf(older, newer, seededDay)
+
+        // Most recent non-seeded entry wins, case-insensitive match, scales by grams and default serving.
+        val items = parseFoods("一杯生椰拿铁、oatly燕麦奶100ml和一碗米饭", history)
+        assertEquals(listOf("生椰拿铁", "Oatly燕麦奶", "米饭"), items.map { it.name })
+        assertEquals(400.0, items[0].grams, 1e-8)
+        assertEquals(listOf(220.0, 4.0, 26.0, 11.0), items[0].values)
+        assertTrue(items[0].source.startsWith("历史记录"))
+        assertEquals(100.0, items[1].grams, 1e-8)
+        assertEquals(listOf(50.0, 1.0, 7.0, 1.5), items[1].values)
+        // Built-in auto-estimate in history does not corrupt default serving of 米饭 (200g).
+        assertEquals(200.0, items[2].grams, 1e-8)
+
+        // Whole-meal (grams = 0.0) and regex special characters in name scale safely without dividing by zero.
+        val whole = parseFoods("半份轻食套餐(低脂)", history).single()
+        assertEquals(0.0, whole.grams, 0.0)
+        assertEquals(listOf(240.0, 19.0, 23.0, 7.0), whole.values)
+    }
+
+    @Test fun localRecognitionParsesNutritionFactsTable() {
+        val gb = """
+            无糖燕麦奶
+            营养成分表
+            项目 每100毫升 NRV%
+            能量 210千焦 2%
+            蛋白质 1.2克 2%
+            脂肪 1.5克 3%
+            反式脂肪 0克 0%
+            碳水化合物 7.5克 3%
+            钠 45毫克 2%
+        """.trimIndent()
+        val oat = parseFoods(gb).single()
+        assertEquals("无糖燕麦奶", oat.name)
+        assertEquals(100.0, oat.grams, 1e-8)
+        assertEquals(listOf(50.2, 1.2, 7.5, 1.5), oat.values)
+        assertTrue(oat.source.startsWith("营养成分表"))
+
+        // Scales from per-100g to actual eaten grams, and handles parenthesized units & kcal directly.
+        val scaled = parseFoods("高蛋白威化 每100g 能量(千焦) 1674 蛋白质(克) 20 脂肪(克) 12 碳水化合物(克) 50 吃了50g").single()
+        assertEquals("高蛋白威化", scaled.name)
+        assertEquals(50.0, scaled.grams, 1e-8)
+        assertEquals(listOf(200.0, 10.0, 25.0, 6.0), scaled.values)
+
+        // Per-serving basis with kcal and missing nutrient preserved as null.
+        val bar = parseFoods("蛋白棒 每份(45g) 热量 180kcal 蛋白质 15g 脂肪 5g").single()
+        assertEquals("蛋白棒", bar.name)
+        assertEquals(45.0, bar.grams, 1e-8)
+        assertEquals(listOf(180.0, 15.0, null, 5.0), bar.values)
+
+        // Skips trans/saturated fat even when appearing before total fat.
+        val reordered = parseFoods("营养成分表 每100g 能量 837kJ 反式脂肪 0g 饱和脂肪 2g 脂肪 8.5g 蛋白质 6g 碳水 30g").single()
+        assertEquals(8.5, reordered.values[3]!!, 1e-8)
+    }
+
     @Test fun demoIsReproducibleAndComputedFromFoodRecords() {
         val days = demoDays(date)
         assertEquals(days, demoDays(date))

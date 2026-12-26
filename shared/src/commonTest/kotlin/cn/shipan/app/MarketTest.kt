@@ -127,6 +127,10 @@ class MarketTest {
         assertTrue(runCatching {reply(body.replace("stop","length"))}.isFailure)
         assertTrue(runCatching {reply("""{"choices":[{"finish_reason":"stop","message":{"content":" "}}]}""")}.isFailure)
         assertTrue(runCatching {decodeFoods(content.replace("150","-150"),"AI")}.isFailure)
+        val labelReq = photoRequest(MealInput.Photo("abc", label = true))
+        val userText = labelReq.getValue("messages").jsonArray[1].jsonObject
+            .getValue("content").jsonArray[0].jsonObject.getValue("text").jsonPrimitive.content
+        assertTrue("营养成分表" in userText && "4.184" in userText)
     }
 
     @Test fun analysisSendsOnlyTheSummary() {
