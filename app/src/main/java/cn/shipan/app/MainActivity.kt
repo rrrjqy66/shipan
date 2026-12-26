@@ -14,11 +14,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.activity.viewModels
 import androidx.compose.runtime.SideEffect
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.URI
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.*
@@ -26,8 +28,14 @@ import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     private val host: AndroidHost by viewModels()
-    private val camera = registerForActivityResult(TakePicturePreview()) { bmp ->
-        if (bmp != null) host.photo { bmp }
+    private val camera = registerForActivityResult(TakePicture()) { ok ->
+        val file = host.cameraFile
+        val uri = host.cameraUri
+        host.cameraFile = null
+        host.cameraUri = null
+        if (ok && file != null && uri != null) host.photo {
+            try { readPhoto(contentResolver, uri) } finally { file.delete() }
+        } else file?.delete()
     }
     private val gallery = registerForActivityResult(GetContent()) { uri ->
         if (uri != null) host.photo { readPhoto(contentResolver, uri) }
@@ -45,7 +53,14 @@ class MainActivity : ComponentActivity() {
     fun choose(which:Int, name:String="") {
         try {
             when(which) {
-                0 -> camera.launch(null)
+                0 -> {
+                    val dir = File(cacheDir, "photos").apply { mkdirs() }
+                    val file = File(dir, "capture.jpg")
+                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                    host.cameraFile = file
+                    host.cameraUri = uri
+                    camera.launch(uri)
+                }
                 1 -> gallery.launch("image/*")
                 2 -> speech.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -55,7 +70,12 @@ class MainActivity : ComponentActivity() {
                 3 -> input.launch(arrayOf("application/json","text/plain","application/octet-stream"))
                 4 -> output.launch(name)
             }
-        } catch (_: Exception) { host.notice("设备未提供此功能，可改用文字或手填。") }
+        } catch (_: Exception) {
+            host.cameraFile?.delete()
+            host.cameraFile = null
+            host.cameraUri = null
+            host.notice("设备未提供此功能，可改用文字或手填。")
+        }
     }
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,6 +130,8 @@ class AndroidHost(private val app:Application): AndroidViewModel(app), Platform 
     private var pending: String? = null
     var onSpeech: ((String)->Unit)? = null
     private var onPhoto: ((String)->Unit)? = null
+    var cameraFile: File? = null
+    var cameraUri: Uri? = null
 
     override fun pickBackup(done:(String)->Unit) { onBackup=done; activity?.choose(3) }
     override fun exportBackup(name:String,data:String) { pending=data; activity?.choose(4,name) }

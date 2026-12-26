@@ -3,12 +3,12 @@ package cn.shipan.app
 import kotlin.math.roundToInt
 
 // Illustrative cooked portions for the offline prototype, not clinical nutrition data.
-private data class Dish(val food: Food, val serving: Int, val aliases: List<String>)
+private data class Dish(val food: Food, val serving: Double, val aliases: List<String>, val history: Boolean = false)
 
 private fun dish(name: String, serving: Int, kcal: Int, protein: Double, carbs: Double,
                  fat: Double, vararg aliases: String) = Dish(
     Food(name, 100.0, listOf(kcal.toDouble(), protein, carbs, fat), "食物库估算"),
-    serving, listOf(name) + aliases
+    serving.toDouble(), listOf(name) + aliases
 )
 
 private val dishes = listOf(
@@ -50,43 +50,175 @@ private val dishes = listOf(
 )
 
 val catalog: List<Food> = dishes.map { it.food }
-private val byName = dishes.flatMap { dish -> dish.aliases.map { it to dish } }.toMap()
+private val byName = dishes.flatMap { dish -> dish.aliases.map { it.lowercase() to dish } }.toMap()
 private val names = byName.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
 private const val amount = """(\d{1,5}(?:\.\d+)?|[半一二两三四五六七八九十])\s*(千克|公斤|毫升|kg|ml|克|g|斤|两|碗|杯|盒|个|份|盘|根|片|块|袋|瓶|颗|只|勺)"""
 private val portion = Regex("""(?:$amount\s*(?:的)?)?($names)""", RegexOption.IGNORE_CASE)
 private val afterName = Regex("""^\s*$amount""", RegexOption.IGNORE_CASE)
 
-private fun estimatedGrams(dish: Dish, number: String, unit: String): Double {
-    val count = when (number) {
-        "" -> 1.0
-        "半" -> 0.5
-        "两" -> 2.0
-        else -> number.toDoubleOrNull() ?: "零一二三四五六七八九十".indexOf(number).toDouble()
+private val labelMarker = Regex("""营养成分表?|营养标签|nutrition\s+facts""", RegexOption.IGNORE_CASE)
+private val labelBasis = Regex(
+    """每\s*(\d{1,5}(?:\.\d+)?)\s*(千克|公斤|kg|克|g|毫升|ml)|(?:每份|per\s+serving)\s*[（(]?\s*(\d{1,5}(?:\.\d+)?)\s*(千克|公斤|kg|克|g|毫升|ml)\s*[）)]?|per\s+(\d{1,5}(?:\.\d+)?)\s*(kg|g|ml)""",
+    RegexOption.IGNORE_CASE
+)
+private val labelIntake = Regex(
+    """(?:吃了约?|食用|摄入|实际|实吃)\s*[:：=]?\s*(\d{1,5}(?:\.\d+)?)\s*(千克|公斤|kg|克|g|毫升|ml)""",
+    RegexOption.IGNORE_CASE
+)
+private val labelNet = Regex(
+    """(?:净含量|净重|规格)\s*[:：=]?\s*(\d{1,5}(?:\.\d+)?)\s*(千克|公斤|kg|克|g|毫升|ml)""",
+    RegexOption.IGNORE_CASE
+)
+private val kcalUnit = Regex("""(\d{1,6}(?:\.\d+)?)\s*(?:kcal|千卡|大卡|卡路里)(?![a-zA-Z])""", RegexOption.IGNORE_CASE)
+private val kcalParen = Regex("""(?:能量|热量|energy|calories?)\s*[（(]\s*(?:kcal|千卡|大卡)\s*[）)]\s*[:：=]?\s*(?:\d{1,3}(?:\.\d+)?%\s+)?(\d{1,6}(?:\.\d+)?)(?![\d.%])""", RegexOption.IGNORE_CASE)
+private val kcalWord = Regex("""(?:热量|卡路里|calories?)\s*[:：=]?\s*(?:\d{1,3}(?:\.\d+)?%\s+)?(\d{1,6}(?:\.\d+)?)\s*卡?(?![\d.%a-zA-Z千])""", RegexOption.IGNORE_CASE)
+private val kjUnit = Regex("""(\d{1,6}(?:\.\d+)?)\s*(?:kJ|千焦)(?![a-zA-Z])""", RegexOption.IGNORE_CASE)
+private val kjParen = Regex("""(?:能量|热量|energy)\s*[（(]\s*(?:kJ|千焦)\s*[）)]\s*[:：=]?\s*(?:\d{1,3}(?:\.\d+)?%\s+)?(\d{1,6}(?:\.\d+)?)(?![\d.%])""", RegexOption.IGNORE_CASE)
+private val proteinField = Regex("""(?:蛋白质|蛋白|protein)\s*(?:[（(]\s*(?:克|g)\s*[）)])?\s*[:：=]?\s*(?:\d{1,3}(?:\.\d+)?%\s+)?(\d{1,5}(?:\.\d+)?)\s*(?:克|g)?(?![\d.%])""", RegexOption.IGNORE_CASE)
+private val carbsField = Regex("""(?:碳水化合物|碳水|carbohydrates?|carbs?)\s*(?:[（(]\s*(?:克|g)\s*[）)])?\s*[:：=]?\s*(?:\d{1,3}(?:\.\d+)?%\s+)?(\d{1,5}(?:\.\d+)?)\s*(?:克|g)?(?![\d.%])""", RegexOption.IGNORE_CASE)
+private val fatField = Regex("""(?:总脂肪|脂肪|total\s+fat|fat)\s*(?:[（(]\s*(?:克|g)\s*[）)])?\s*[:：=]?\s*(?:\d{1,3}(?:\.\d+)?%\s+)?(\d{1,5}(?:\.\d+)?)\s*(?:克|g)?(?![\d.%])""", RegexOption.IGNORE_CASE)
+private val fatSkip = listOf("反式", "饱和", "不饱和", "trans ", "saturated ", "unsaturated ")
+
+private fun weightGrams(number: String, unit: String): Double? {
+    val v = number.toDoubleOrNull() ?: return null
+    val scale = when (unit.lowercase()) {
+        "千克", "公斤", "kg" -> 1000.0
+        else -> 1.0
     }
+    return (v * scale).takeIf { it in 0.001..100_000.0 }
+}
+
+private fun findNutrient(text: String, pattern: Regex, skip: List<String> = emptyList()): Pair<Double, Int>? {
+    for (m in pattern.findAll(text)) {
+        val before = text.substring(maxOf(0, m.range.first - 12), m.range.first)
+        if (skip.any { before.endsWith(it, ignoreCase = true) }) continue
+        val v = m.groupValues[1].toDoubleOrNull() ?: continue
+        if (v in 0.0..1e6) return v to m.range.first
+    }
+    return null
+}
+
+private fun parseNutritionLabel(text: String): Food? {
+    val energyHit = findNutrient(text, kcalUnit)
+        ?: findNutrient(text, kcalParen)
+        ?: findNutrient(text, kcalWord)
+        ?: (findNutrient(text, kjUnit) ?: findNutrient(text, kjParen))?.let { (kj, pos) ->
+            (kj / 4.184) to pos
+        }
+    val proteinHit = findNutrient(text, proteinField)
+    val carbsHit = findNutrient(text, carbsField)
+    val fatHit = findNutrient(text, fatField, fatSkip)
+    val hits = listOfNotNull(energyHit, proteinHit, carbsHit, fatHit)
+    val marker = labelMarker.find(text)
+    if (hits.size < 2 && (marker == null || hits.isEmpty())) return null
+
+    val basisMatch = labelBasis.find(text)
+    val baseGrams = basisMatch?.let { m ->
+        listOf(1 to 2, 3 to 4, 5 to 6).firstNotNullOfOrNull { (n, u) ->
+            m.groupValues[n].takeIf { it.isNotEmpty() }?.let { weightGrams(it, m.groupValues[u]) }
+        }
+    } ?: 100.0
+    val intakeMatch = labelIntake.find(text)
+    val netMatch = labelNet.find(text)
+    val targetMatch = intakeMatch ?: netMatch
+    val targetGrams = targetMatch?.let { weightGrams(it.groupValues[1], it.groupValues[2]) }
+    val grams = targetGrams ?: baseGrams
+    val ratio = grams / baseGrams
+    val values = listOf(energyHit?.first, proteinHit?.first, carbsHit?.first, fatHit?.first).map {
+        it?.let { v -> (v * ratio * 10.0).roundToInt() / 10.0 }
+    }
+    val firstPos = (listOfNotNull(marker?.range?.first, basisMatch?.range?.first, intakeMatch?.range?.first, netMatch?.range?.first) +
+        hits.map { it.second }).minOrNull() ?: 0
+    val rawName = text.substring(0, firstPos)
+        .replace(Regex("""(?:项目|NRV%|含量)\s*$""", RegexOption.IGNORE_CASE), "")
+        .trim { it.isWhitespace() || it in ":：,，、-—()（）[]【】" }
+        .lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.lastOrNull().orEmpty()
+    val name = rawName.take(60).ifBlank { "营养成分表食物" }
+    val basisLabel = if (baseGrams == baseGrams.roundToInt().toDouble()) "${baseGrams.roundToInt()}g" else "${baseGrams}g"
+    val targetLabel = if (grams == grams.roundToInt().toDouble()) "${grams.roundToInt()}g" else "${grams}g"
+    val source = when {
+        intakeMatch != null -> "营养成分表 · 按食用${targetLabel}换算"
+        netMatch != null -> "营养成分表 · 按净含量${targetLabel}换算，请核对份量"
+        else -> "营养成分表 · 按每${basisLabel}，请核对份量"
+    }
+    return Food(name, grams, values, source)
+}
+
+private fun countOf(number: String): Double = when (number) {
+    "" -> 1.0
+    "半" -> 0.5
+    "两" -> 2.0
+    else -> number.toDoubleOrNull() ?: "零一二三四五六七八九十".indexOf(number).toDouble()
+}
+
+private fun estimatedGrams(dish: Dish, number: String, unit: String): Double {
+    val count = countOf(number)
     val grams = when (unit.lowercase()) {
-        "克", "g", "毫升", "ml" -> 1
-        "公斤", "千克", "kg" -> 1000
-        "斤" -> 500
-        "两" -> 50
-        "勺" -> 15
-        "盘", "碗", "份" -> if (dish.food.name == "水饺") 220 else dish.serving
+        "克", "g", "毫升", "ml" -> 1.0
+        "公斤", "千克", "kg" -> 1000.0
+        "斤" -> 500.0
+        "两" -> 50.0
+        "勺" -> 15.0
+        "盘", "碗", "份" -> if (!dish.history && dish.food.name == "水饺") 220.0 else dish.serving
         else -> dish.serving
     }
     return count * grams
 }
 
-/** Offline dictionary matching. Longest matching dish wins over its ingredients. */
-fun parseFoods(text: String): List<Food> {
-    val matches = portion.findAll(text).toList()
+private fun isBuiltinSource(source: String) =
+    source == "模拟估算" || source == "食物库估算" || source.startsWith("本地估算")
+
+private fun mergedLookup(history: List<Day>): Pair<Map<String, Dish>, Regex> {
+    if (history.isEmpty()) return byName to portion
+    val merged = byName.toMutableMap()
+    val seen = mutableSetOf<String>()
+    var added = 0
+    for (day in history.asSequence().filter { !it.seeded }.sortedByDescending { it.date }) {
+        for (meal in day.meals.asReversed()) {
+            for (food in meal.foods.asReversed()) {
+                val name = food.name.trim()
+                if (name.isBlank() || name == "整餐") continue
+                val key = name.lowercase()
+                if (!seen.add(key)) continue
+                if (key in byName && isBuiltinSource(food.source)) continue
+                val base = if (food.grams > 0) food.scaled(100.0) else food
+                merged[key] = Dish(base.copy(name = name), food.grams, listOf(name), history = true)
+                if (++added >= 500) break
+            }
+            if (added >= 500) break
+        }
+        if (added >= 500) break
+    }
+    if (added == 0) return byName to portion
+    val allNames = merged.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+    return merged to Regex("""(?:$amount\s*(?:的)?)?($allNames)""", RegexOption.IGNORE_CASE)
+}
+
+/** Offline matching: nutrition facts tables first, then built-in + historical foods. Longest match wins. */
+fun parseFoods(text: String, history: List<Day> = emptyList()): List<Food> {
+    parseNutritionLabel(text)?.let { return listOf(it) }
+    val (lookup, regex) = mergedLookup(history)
+    val matches = regex.findAll(text).toList()
     return matches.mapIndexedNotNull { index, match ->
         val (number, unit, name) = match.destructured
-        val dish = byName.getValue(name)
+        val dish = lookup.getValue(name.lowercase())
         // Stop at the next match so "米饭 两个鸡蛋" doesn't apply 两个 twice.
         val next = matches.getOrNull(index + 1)?.range?.first ?: text.length
         val suffix = afterName.find(text.substring(match.range.last + 1, next))
-        val grams = if (suffix == null) estimatedGrams(dish, number, unit)
-            else estimatedGrams(dish, suffix.groupValues[1], suffix.groupValues[2])
+        val parsedNumber = suffix?.groupValues?.get(1) ?: number
+        val parsedUnit = suffix?.groupValues?.get(2) ?: unit
+        if (dish.food.grams == 0.0) {
+            val weightUnit = parsedUnit.lowercase() in setOf("克", "g", "毫升", "ml", "公斤", "千克", "kg", "斤", "两", "勺")
+            val count = if (weightUnit) 1.0 else countOf(parsedNumber)
+            if (count <= 0 || count > 1000) return@mapIndexedNotNull null
+            return@mapIndexedNotNull dish.food.copy(
+                values = dish.food.values.map { it?.times(count) },
+                source = "历史记录 · 份量待核对"
+            )
+        }
+        val grams = estimatedGrams(dish, parsedNumber, parsedUnit)
         if (grams <= 0 || grams > 100000) return@mapIndexedNotNull null
+        if (dish.history) return@mapIndexedNotNull dish.food.scaled(grams).copy(source = "历史记录 · 份量待核对")
         val uncertainty = when (dish.food.name) {
             "奶茶", "拿铁", "酸奶" -> "份量、糖量"
             "番茄炒蛋", "清炒时蔬", "西兰花", "红烧肉", "宫保鸡丁", "麻婆豆腐",
